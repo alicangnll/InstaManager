@@ -21,6 +21,29 @@ Bu araç Instagram'ın özel (private) API'leriyle etkileşir ve Instagram'ın H
 
 ---
 
+## 🪟 Windows EXE (Python Kurulumu Gerekmez)
+
+Windows kullanıcıları aracı **tek dosya bir `.exe`** olarak çalıştırabilir — Python kurulumu veya kütüphane gerekmez.
+
+### Seçenek A: Hazır EXE'yi indirin (En kolay)
+1. Bu deponun [Releases](https://github.com/startingfrom0rating/Instagram-Message-Deleter/releases) sayfasına gidin.
+2. En son sürümden **`InstagramDMTool.exe`** dosyasını indirin.
+3. Çift tıklayıp çalıştırın!
+
+> EXE, bir sürüm etiketi (`v*`) push'landığında GitHub Actions tarafından Windows'ta otomatik derlenir; böylece her zaman en son kaynak kodla eşleşir. Depo sayfasındaki **Actions** sekmesinden ("Build Windows EXE" → "Run workflow") elle de tetikleyebilir ve çıktıyı o çalıştırmanın Artifacts bölümünden indirebilirsiniz.
+
+### Seçenek B: Windows'ta kendiniz derleyin
+1. Bu depoyu indirin (aşağıdaki Adım 2'ye bakın).
+2. **`build_windows.bat`** dosyasına çift tıklayın — her şeyi kurar ve `dist\InstagramDMTool.exe` dosyasını üretir.
+
+### ⚠️ Antivirüs / SmartScreen Notu
+EXE imzasız olduğu için Windows SmartScreen veya bazı antivirüsler uyarı gösterebilir ("Windows bilgisayarınızı korudu"). Bu, PyInstaller ile paketlenmiş araçlarda yaygın bir yanlış pozitiftir. Dosyayı bu deponun resmi Releases sayfasından indirdiyseniz **"Daha fazla bilgi" → "Yine de çalıştır"** seçin. Yalnızca kendinizin derlediği veya resmi Releases sayfasından indirilen dosyaları çalıştırın.
+
+### 📁 Dosyalarım nerede?
+EXE, `session.json` dosyasını (giriş bilgisi, sadece-sahip izinleriyle saklanır) ve `exports/` klasörünü **EXE'yi yerleştirdiğiniz klasörde** oluşturur.
+
+---
+
 ## 📚 Yeni Başlayanlar İçin Eksiksiz Rehber
 
 Bu rehber, daha önce hiç kod yazmamış olsanız bile bilmeniz gereken her şeyi adım adım anlatır!
@@ -168,9 +191,6 @@ Menüden **Seçenek 1**'i seçin. İki giriş yöntemi arasından seçim yapabil
 5. Araçta **Seçenek 1 -> Yöntem 2**'yi seçin, `sessionid` değerinizi yapıştırın ve Enter'a basın.
 
 Oturumunuz otomatik olarak `session.json` dosyasına kaydedilir, böylece çalıştırmalar arasında giriş yapmış kalırsınız! Dosya **sadece sahip erişimine izin veren izinlerle (`0600`)** yazılır ve `.gitignore` sayesinde git'e girmez — bu dosyaya şifreniz gibi davranın.
-
-<img width="2932" height="1248" alt="image" src="https://github.com/user-attachments/assets/803c6834-c354-43aa-b9ca-0bbd3208847b" />
-
 
 ---
 

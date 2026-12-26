@@ -324,8 +324,14 @@ def linkify_html(text: str) -> str:
     return url_pattern.sub(r'<a href="\1" target="_blank" rel="noopener noreferrer">\1</a>', escaped).replace('\n', '<br>')
 
 
-def export_chat_to_txt(thread_info: dict, messages: List[dict], output_file: str):
-    """Save conversation to plain text file (.txt)."""
+def export_chat_to_txt(thread_info: dict, messages: List[dict], output_file: str,
+                       prepend_existing_body: Optional[str] = None):
+    """Save conversation to plain text file (.txt).
+
+    When prepend_existing_body is given (a chat.txt resumed from a TXT-only
+    export), the previous message body is written after the newly fetched
+    older history so the file contains the full conversation.
+    """
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
     with open(output_file, 'w', encoding='utf-8') as f:
         f.write("=" * 80 + "\n")
@@ -335,7 +341,10 @@ def export_chat_to_txt(thread_info: dict, messages: List[dict], output_file: str
         f.write(f"Title:          {thread_info.get('title', 'Untitled')}\n")
         f.write(f"Export Date:    {thread_info.get('export_date', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))}\n")
         f.write(f"Participants:   {', '.join(thread_info.get('participants', []))}\n")
-        f.write(f"Total Messages: {len(messages)}\n")
+        total = len(messages)
+        if prepend_existing_body:
+            total += prepend_existing_body.count('[20')  # rough count of message blocks in old body
+        f.write(f"Total Messages: {total}\n")
         f.write("=" * 80 + "\n\n")
 
         for msg in messages:
@@ -353,17 +362,22 @@ def export_chat_to_txt(thread_info: dict, messages: List[dict], output_file: str
                 f.write(f"  [{mf.get('type', 'media').upper()}: {local_path}]\n")
             f.write("\n")
 
+        if prepend_existing_body:
+            f.write(prepend_existing_body)
+
 
 def export_chat_to_json(thread_info: dict, messages: List[dict], output_file: str):
-    """Save conversation to structured JSON file (.json)."""
-    os.makedirs(os.path.dirname(output_file), exist_ok=True)
+    """Save conversation to structured JSON file (.json) atomically."""
+    os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
     payload = {
         "metadata": thread_info,
         "message_count": len(messages),
         "messages": messages
     }
-    with open(output_file, 'w', encoding='utf-8') as f:
+    tmp_file = f"{output_file}.tmp"
+    with open(tmp_file, 'w', encoding='utf-8') as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, output_file)
 
 
 def export_chat_to_html(thread_info: dict, messages: List[dict], output_file: str):
@@ -1173,10 +1187,243 @@ class IGDMTool:
             print(f"Failed to select thread: {e}")
             return False
 
-    def fetch_all_messages_paginated(self, max_messages: int = 5000, thread_id: Optional[str] = None) -> List[dict]:
+    @staticmethod
+    def _parse_item_timestamp(raw_ts: Any) -> Optional[float]:
+        """Parse an Instagram item timestamp (seconds, microseconds, or datetime) to float seconds."""
+        if raw_ts is None:
+            return None
+        if isinstance(raw_ts, datetime):
+            return raw_ts.timestamp()
+        try:
+            ts = float(raw_ts)
+            if ts > 1e11:
+                ts = ts / 1000000.0
+            return ts
+        except (TypeError, ValueError):
+            return None
+
+    def fetch_messages_with_state(
+        self,
+        thread_id: Optional[str] = None,
+        max_messages: Optional[int] = 5000,
+        start_cursor: Optional[str] = None,
+        stop_before_ts: Optional[float] = None,
+        stop_at_ids: Optional[set] = None,
+        page_size: int = 33,
+        quiet: bool = False,
+        on_batch: Optional[Any] = None,
+        checkpoint_interval: int = 1000,
+    ) -> dict:
+        """
+        Fetch messages from a thread with full cursor pagination and return both
+        the fetched items and exact pagination state so callers can resume without
+        gaps or redundant re-downloads.
+
+        max_messages <= 0 or None means unlimited (fetch until boundary/stop condition).
+        start_cursor jumps directly to messages older than that cursor/item_id.
+        stop_at_ids / stop_before_ts stops early once already-exported messages are reached.
+        """
+        target_thread_id = str(thread_id or self.selected_thread_id or "")
+        if not target_thread_id:
+            if not quiet:
+                print("Please select a conversation thread first.")
+            return {
+                "messages": [],
+                "oldest_cursor": start_cursor,
+                "reached_beginning": False,
+                "stopped_at_existing": False,
+                "interrupted": False,
+            }
+
+        unlimited = (max_messages is None or max_messages <= 0)
+        all_messages: List[dict] = []
+        cursor = start_cursor
+        last_valid_cursor = start_cursor
+        seen_ids = set()
+        page = 1
+        consecutive_empty_pages = 0
+        consecutive_errors = 0
+        reached_beginning = False
+        stopped_at_existing = False
+        interrupted = False
+        last_checkpoint_count = 0
+
+        cutoff_str = ""
+        if stop_before_ts:
+            cutoff_str = datetime.fromtimestamp(stop_before_ts).strftime("%Y-%m-%d %H:%M:%S")
+
+        if not quiet:
+            limit_desc = "all available" if unlimited else f"up to {max_messages}"
+            print(f"Fetching {limit_desc} messages with cursor pagination (page size {page_size})...")
+            if start_cursor:
+                print(f"Resuming older history from cursor: {start_cursor}")
+            if stop_before_ts:
+                print(f"Stopping early once messages reach {cutoff_str} (incremental sync).")
+
+        try:
+            while (unlimited or len(all_messages) < max_messages) and consecutive_empty_pages < 2 and consecutive_errors < 3:
+                try:
+                    params = {
+                        "visual_message_return_type": "unseen",
+                        "direction": "older",
+                        "seq_id": "40065",
+                        "limit": str(page_size)
+                    }
+                    if cursor:
+                        params["cursor"] = cursor
+
+                    response = self.client.private_request(
+                        f"direct_v2/threads/{target_thread_id}/",
+                        params=params
+                    )
+
+                    if not response or 'thread' not in response:
+                        consecutive_errors += 1
+                        if consecutive_errors >= 3:
+                            interrupted = True
+                            break
+                        time.sleep(1.5 * consecutive_errors)
+                        continue
+
+                    consecutive_errors = 0
+                    thread = response['thread']
+                    items = thread.get('items', [])
+
+                    if not items:
+                        if thread.get("has_older") is False or thread.get("prev_cursor") == "MINCURSOR":
+                            reached_beginning = True
+                            if not quiet:
+                                print("\nReached beginning of conversation (no more items returned).")
+                            break
+                        consecutive_empty_pages += 1
+                        if consecutive_empty_pages >= 2:
+                            reached_beginning = True
+                            if not quiet:
+                                print("\nReached beginning of conversation (no more items returned).")
+                            break
+                        time.sleep(1.0)
+                        continue
+
+                    consecutive_empty_pages = 0
+                    new_in_page = 0
+                    oldest_ts_in_page = None
+                    hit_existing_id = False
+                    hit_limit = False
+                    truncated_mid_page = False
+                    last_appended_item_id = None
+
+                    for item_idx, item in enumerate(items):
+                        raw_mid = item.get('item_id') or item.get('id') or item.get('client_context')
+                        mid = str(raw_mid) if raw_mid is not None else f"__idx_{len(all_messages)}"
+
+                        if stop_at_ids and raw_mid is not None and str(raw_mid) in stop_at_ids:
+                            hit_existing_id = True
+
+                        ts = self._parse_item_timestamp(item.get('timestamp'))
+                        if ts is not None and (oldest_ts_in_page is None or ts < oldest_ts_in_page):
+                            oldest_ts_in_page = ts
+
+                        if mid not in seen_ids:
+                            seen_ids.add(mid)
+                            all_messages.append(item)
+                            new_in_page += 1
+                            if raw_mid is not None and str(raw_mid) not in ("", "Unknown"):
+                                last_appended_item_id = str(raw_mid)
+                            if not unlimited and len(all_messages) >= max_messages:
+                                hit_limit = True
+                                truncated_mid_page = (item_idx < len(items) - 1)
+                                break
+
+                    # Update cursor accurately so resuming never skips items if limit hit mid-page
+                    page_oldest_cursor = thread.get("oldest_cursor")
+                    if truncated_mid_page and last_appended_item_id:
+                        last_valid_cursor = last_appended_item_id
+                    elif page_oldest_cursor and page_oldest_cursor not in ("MINCURSOR", "MAXCURSOR"):
+                        last_valid_cursor = str(page_oldest_cursor)
+                    elif last_appended_item_id:
+                        last_valid_cursor = last_appended_item_id
+
+                    if not quiet:
+                        print(f"\r  Page {page:3d}: {new_in_page} msgs/page, total {len(all_messages)}", end="", flush=True)
+
+                    if on_batch and (len(all_messages) - last_checkpoint_count) >= checkpoint_interval:
+                        last_checkpoint_count = len(all_messages)
+                        try:
+                            on_batch(all_messages, last_valid_cursor)
+                        except Exception:
+                            pass
+
+                    # Check overlap with already-exported messages (incremental newer sync)
+                    if stop_at_ids is not None:
+                        if hit_existing_id or (stop_before_ts is not None and oldest_ts_in_page is not None and oldest_ts_in_page < stop_before_ts):
+                            stopped_at_existing = True
+                    elif stop_before_ts is not None and oldest_ts_in_page is not None and oldest_ts_in_page <= stop_before_ts:
+                        stopped_at_existing = True
+
+                    # Check beginning-of-conversation indicators
+                    if thread.get("has_older") is False or thread.get("prev_cursor") == "MINCURSOR":
+                        if not truncated_mid_page:
+                            reached_beginning = True
+
+                    if stopped_at_existing:
+                        if not quiet:
+                            print(f"\nReached already-exported history; stopping incremental sync.")
+                        break
+
+                    if reached_beginning:
+                        if not quiet:
+                            print("\nReached earliest message in conversation.")
+                        break
+
+                    if hit_limit:
+                        if not quiet:
+                            print(f"\nReached requested limit of {max_messages} messages.")
+                        break
+
+                    # Only use oldest_cursor when paginating older (never next_cursor / MAXCURSOR)
+                    next_cursor = thread.get("oldest_cursor")
+                    if not next_cursor or next_cursor in ("MINCURSOR", "MAXCURSOR") or str(next_cursor) == str(cursor):
+                        reached_beginning = True
+                        if not quiet:
+                            print("\nNo further cursor provided - reached the earliest message.")
+                        break
+
+                    if new_in_page == 0:
+                        if not quiet:
+                            print("\nNo new messages returned on page - stopping pagination.")
+                        break
+
+                    cursor = str(next_cursor)
+                    page += 1
+                    time.sleep(0.2)
+
+                except Exception as e:
+                    if not quiet:
+                        print(f"\n  [!] Notice on page {page}: {e}")
+                    consecutive_errors += 1
+                    if consecutive_errors >= 3:
+                        interrupted = True
+                        break
+                    time.sleep(1.5 * consecutive_errors)
+        except KeyboardInterrupt:
+            interrupted = True
+            if not quiet:
+                print("\n[!] Download interrupted by user - keeping messages fetched so far.")
+
+        return {
+            "messages": all_messages,
+            "oldest_cursor": last_valid_cursor,
+            "reached_beginning": reached_beginning,
+            "stopped_at_existing": stopped_at_existing,
+            "interrupted": interrupted,
+        }
+
+    def fetch_all_messages_paginated(self, max_messages: Optional[int] = 5000, thread_id: Optional[str] = None,
+                                     stop_before_ts: Optional[float] = None,
+                                     start_cursor: Optional[str] = None) -> List[dict]:
         """
         Fetch messages from the selected thread with PROPER Instagram pagination.
-        Uses exact mobile API parameters: direction='older', limit='20', seq_id='40065',
+        Uses exact mobile API parameters: direction='older', limit='33', seq_id='40065',
         and properly handles oldest_cursor and MINCURSOR boundaries.
         Supports passing an explicit thread_id or defaults to self.selected_thread_id.
         """
@@ -1185,99 +1432,29 @@ class IGDMTool:
             print("Please select a conversation thread first.")
             return []
 
-        all_messages = []
-        cursor = None
-        seen_ids = set()
-        page = 1
-        consecutive_empty_pages = 0
-        
-        print(f"Fetching up to {max_messages} messages with cursor pagination...")
-        
-        while len(all_messages) < max_messages and consecutive_empty_pages < 3:
-            try:
-                # Use Instagram's standard mobile batch parameters
-                params = {
-                    "visual_message_return_type": "unseen",
-                    "direction": "older",
-                    "seq_id": "40065",
-                    "limit": "20"
-                }
-                if cursor:
-                    params["cursor"] = cursor
-                
-                response = self.client.private_request(
-                    f"direct_v2/threads/{target_thread_id}/", 
-                    params=params
-                )
-                
-                if not response or 'thread' not in response:
-                    consecutive_empty_pages += 1
-                    if consecutive_empty_pages >= 3:
-                        break
-                    page += 1
-                    time.sleep(1)
-                    continue
-                
-                thread = response['thread']
-                items = thread.get('items', [])
-                
-                if not items:
-                    consecutive_empty_pages += 1
-                    if consecutive_empty_pages >= 2:
-                        print("Reached beginning of conversation (no more items returned).")
-                        break
-                    page += 1
-                    time.sleep(1)
-                    continue
-                
-                consecutive_empty_pages = 0
-                new_in_page = 0
-                for item in items:
-                    mid = str(item.get('item_id') or item.get('id') or item.get('client_context') or len(all_messages))
-                    if mid not in seen_ids:
-                        seen_ids.add(mid)
-                        all_messages.append(item)
-                        new_in_page += 1
-                        if len(all_messages) >= max_messages:
-                            break
-                
-                print(f"  Page {page:2d}: Retrieved {new_in_page} messages (Total so far: {len(all_messages)})")
-                
-                if len(all_messages) >= max_messages:
-                    print(f"Reached requested limit of {max_messages} messages.")
-                    break
-                
-                # Check pagination boundary indicators
-                if thread.get("has_older") is False:
-                    print("Reached earliest message in conversation (has_older=False).")
-                    break
-                
-                if thread.get("prev_cursor") == "MINCURSOR":
-                    print("Reached beginning of conversation history (MINCURSOR).")
-                    break
-                
-                next_cursor = thread.get("oldest_cursor") or thread.get("next_cursor")
-                if not next_cursor or next_cursor == cursor or new_in_page == 0:
-                    print("No further cursor provided - reached the earliest message.")
-                    break
-                
-                cursor = next_cursor
-                page += 1
-                time.sleep(0.4)
-                
-            except Exception as e:
-                print(f"  [!] Notice on page {page}: {e}")
-                consecutive_empty_pages += 1
-                if consecutive_empty_pages >= 3:
-                    break
-                page += 1
-                time.sleep(1.5)
-        
-        # If raw pagination returned very few items but user asked for more, try instagrapi fallback
-        if len(all_messages) <= 20 and max_messages > 20 and target_thread_id.isdigit():
+        result = self.fetch_messages_with_state(
+            thread_id=target_thread_id,
+            max_messages=max_messages,
+            start_cursor=start_cursor,
+            stop_before_ts=stop_before_ts,
+        )
+        all_messages = result["messages"]
+
+        # If raw pagination returned very few items on a fresh fetch, try instagrapi fallback
+        wants_more = (max_messages is None or max_messages <= 0 or max_messages > 20)
+        if (
+            len(all_messages) <= 20
+            and wants_more
+            and target_thread_id.isdigit()
+            and not stop_before_ts
+            and not start_cursor
+            and not result["reached_beginning"]
+            and not result["interrupted"]
+        ):
             try:
                 print("Checking additional messages via direct_thread fallback...")
-                dt = self.client.direct_thread(int(target_thread_id), amount=min(max_messages, 200))
+                fallback_amt = 200 if (max_messages is None or max_messages <= 0) else min(max_messages, 200)
+                dt = self.client.direct_thread(int(target_thread_id), amount=fallback_amt)
                 if dt and dt.messages:
                     fallback_items = []
                     for dm in dt.messages:
@@ -1289,10 +1466,7 @@ class IGDMTool:
                         all_messages = fallback_items
             except Exception:
                 pass
-                
-        print(f"Total messages retrieved: {len(all_messages)}\n")
-        return all_messages
-                
+
         print(f"Total messages retrieved: {len(all_messages)}\n")
         return all_messages
 
@@ -1851,19 +2025,207 @@ class IGDMTool:
             "user_map": user_map
         }
 
+    @staticmethod
+    def _find_existing_export_dir(base_dir: str, thread_id: str) -> Optional[str]:
+        """Locate an existing export folder for thread_id even if the chat title changed."""
+        if not os.path.isdir(base_dir):
+            return None
+        suffix = f"_{thread_id}"
+        try:
+            for entry in sorted(os.listdir(base_dir)):
+                full_path = os.path.join(base_dir, entry)
+                if os.path.isdir(full_path) and entry.endswith(suffix):
+                    return full_path
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _media_filename(timestamp_str: str, msg_id: str, media_idx: int, ext: str) -> str:
+        ts_clean = (timestamp_str or "date").replace(':', '').replace('-', '').replace(' ', '_')
+        msg_id_clean = sanitize_filename(str(msg_id))
+        return f"{ts_clean}_{msg_id_clean}_{media_idx + 1}.{ext}"
+
+    def _process_raw_item(
+        self,
+        item: Any,
+        user_map: dict,
+        export_dir: str,
+        media_dir: str,
+        download_media: bool,
+        existing_msg: Optional[dict] = None,
+    ) -> Tuple[dict, int, int]:
+        """Convert a raw Instagram message item into export dict and handle/preserve media."""
+        info = extract_message_info(item, self.my_user_id)
+        user_id_str = str(info['user_id'])
+
+        if info['is_sent_by_viewer'] or user_id_str == str(self.my_user_id):
+            sender_name = f"{self.my_username} (You)"
+        elif user_id_str in user_map:
+            sender_name = user_map[user_id_str]
+        else:
+            sender_name = f"User {user_id_str}"
+
+        media_items = extract_media_urls(item)
+        existing_media_files = (existing_msg or {}).get('media_files', [])
+        message_media_records = []
+        total_media = 0
+        downloaded_media = 0
+
+        for m_idx, m in enumerate(media_items):
+            total_media += 1
+            ext = m.get('ext') or 'bin'
+            filename = self._media_filename(info['timestamp'], info['id'], m_idx, ext)
+            file_path = os.path.join(media_dir, filename)
+
+            media_record = {
+                "type": m['type'],
+                "url": m['url'],
+                "ext": ext,
+                "local_path": None,
+                "downloaded": False
+            }
+
+            # 1. Preserve already-downloaded file on disk even if download_media is False
+            if os.path.exists(file_path):
+                media_record['local_path'] = f"media/{filename}"
+                media_record['downloaded'] = True
+                downloaded_media += 1
+            elif m_idx < len(existing_media_files) and existing_media_files[m_idx].get('downloaded'):
+                old_lp = existing_media_files[m_idx].get('local_path')
+                if old_lp and not old_lp.startswith(('http://', 'https://')) and os.path.exists(os.path.join(export_dir, old_lp)):
+                    media_record['local_path'] = old_lp
+                    media_record['downloaded'] = True
+                    downloaded_media += 1
+            # 2. Download if requested and still missing
+            if not media_record['downloaded']:
+                if download_media and m.get('url'):
+                    os.makedirs(media_dir, exist_ok=True)
+                    if download_media_file(m['url'], file_path):
+                        media_record['local_path'] = f"media/{filename}"
+                        media_record['downloaded'] = True
+                        downloaded_media += 1
+                    else:
+                        media_record['local_path'] = m['url']
+                else:
+                    media_record['local_path'] = m.get('url')
+
+            message_media_records.append(media_record)
+
+        processed_msg = {
+            "id": str(info['id']),
+            "user_id": user_id_str,
+            "sender_name": sender_name,
+            "is_sent_by_viewer": bool(info['is_sent_by_viewer']),
+            "timestamp": info['timestamp'],
+            "timestamp_ts": info['timestamp_ts'],
+            "item_type": info['item_type'],
+            "category": info['category'],
+            "summary": info['summary'],
+            "text": item.get('text') if isinstance(item, dict) else getattr(item, 'text', None),
+            "media_files": message_media_records,
+            "raw": item if isinstance(item, dict) else {}
+        }
+        return processed_msg, total_media, downloaded_media
+
+    def _reconcile_existing_media(
+        self,
+        messages: List[dict],
+        export_dir: str,
+        media_dir: str,
+        download_media: bool,
+    ) -> Tuple[int, int]:
+        """
+        Heal local_path/downloaded flags for already-cached files in media/ and,
+        when download_media=True, download any missing media files on existing records.
+        Returns (healed_count, newly_downloaded_count).
+        """
+        healed = 0
+        newly_downloaded = 0
+        for msg in messages:
+            media_files = msg.get('media_files') or []
+            if not media_files:
+                continue
+            msg_id = str(msg.get('id', 'Unknown'))
+            ts_str = msg.get('timestamp', '')
+            for m_idx, mf in enumerate(media_files):
+                lp = mf.get('local_path') or ''
+                if lp and not lp.startswith(('http://', 'https://')) and os.path.exists(os.path.join(export_dir, lp)):
+                    if not mf.get('downloaded'):
+                        mf['downloaded'] = True
+                        healed += 1
+                    continue
+
+                ext = mf.get('ext') or 'bin'
+                filename = self._media_filename(ts_str, msg_id, m_idx, ext)
+                file_path = os.path.join(media_dir, filename)
+                if os.path.exists(file_path):
+                    mf['local_path'] = f"media/{filename}"
+                    if not mf.get('downloaded'):
+                        healed += 1
+                    mf['downloaded'] = True
+                    continue
+
+                if download_media and mf.get('url'):
+                    os.makedirs(media_dir, exist_ok=True)
+                    if download_media_file(mf['url'], file_path):
+                        mf['local_path'] = f"media/{filename}"
+                        mf['downloaded'] = True
+                        newly_downloaded += 1
+        return healed, newly_downloaded
+
+    @staticmethod
+    def _merge_messages(existing_messages: List[dict], new_messages: List[dict]) -> List[dict]:
+        """
+        Merge existing and newly processed messages without duplicates, preserving
+        downloaded local media references, sorted chronologically (oldest -> newest).
+        """
+        merged_by_key: Dict[Tuple, dict] = {}
+
+        def _msg_key(m: dict) -> Tuple:
+            mid = str(m.get('id', ''))
+            if mid and mid != 'Unknown':
+                return ('id', mid)
+            return ('fallback', m.get('timestamp_ts') or 0.0, str(m.get('user_id', '')), str(m.get('summary', '')))
+
+        for m in existing_messages:
+            merged_by_key[_msg_key(m)] = m
+
+        for new_m in new_messages:
+            key = _msg_key(new_m)
+            old_m = merged_by_key.get(key)
+            if old_m:
+                old_media = old_m.get('media_files') or []
+                new_media = new_m.get('media_files') or []
+                for idx, nmf in enumerate(new_media):
+                    if not nmf.get('downloaded') and idx < len(old_media) and old_media[idx].get('downloaded'):
+                        nmf['local_path'] = old_media[idx].get('local_path')
+                        nmf['downloaded'] = True
+            merged_by_key[key] = new_m
+
+        merged = list(merged_by_key.values())
+        merged.sort(key=lambda m: (m.get('timestamp_ts') or 0.0, str(m.get('id', ''))))
+        return merged
+
     def download_chat(
         self,
         thread_id: Optional[str] = None,
         thread_title: Optional[str] = None,
-        max_messages: int = 5000,
+        max_messages: Optional[int] = 0,
         formats: Optional[List[str]] = None,
         download_media: bool = False,
-        base_dir: str = "exports"
+        base_dir: str = "exports",
+        full_rescan: bool = False
     ) -> Optional[str]:
         """
         Download and export a conversation to TXT, JSON, and/or HTML.
-        Optionally downloads media files (photos, videos, audio notes).
-        Returns the export directory path if successful, None otherwise.
+        Supports bidirectional incremental resume:
+        - Fetches newer messages since the latest exported message (stops at boundary)
+        - Resumes older messages from the oldest exported cursor/message back to chat start
+        - Closes any pending gaps from previously interrupted runs
+        - Preserves and backfills missing local media files
+        - Checkpoints progress to chat.json during long downloads
+        max_messages <= 0 or None downloads the complete conversation history.
         """
         if not self.logged_in:
             print("Please login first (Option 1)")
@@ -1882,111 +2244,313 @@ class IGDMTool:
         if thread_title and (not thread_info.get('title') or thread_info.get('title').startswith("Thread ")):
             thread_info['title'] = thread_title
 
-        # Create safe folder name
-        safe_title = sanitize_filename(thread_info.get('title', f"thread_{target_thread_id}"))
-        folder_name = f"{safe_title}_{target_thread_id}"
-        export_dir = os.path.join(base_dir, folder_name)
+        # Reuse existing folder for this thread_id if present (even if title changed)
+        existing_dir = self._find_existing_export_dir(base_dir, target_thread_id)
+        if existing_dir:
+            export_dir = existing_dir
+        else:
+            safe_title = sanitize_filename(thread_info.get('title', f"thread_{target_thread_id}"))
+            folder_name = f"{safe_title}_{target_thread_id}"
+            export_dir = os.path.join(base_dir, folder_name)
+
         media_dir = os.path.join(export_dir, "media")
         os.makedirs(export_dir, exist_ok=True)
 
-        # 1. Fetch messages
-        print(f"[+] Fetching messages (up to {max_messages})...")
-        raw_items = self.fetch_all_messages_paginated(max_messages=max_messages, thread_id=target_thread_id)
-        if not raw_items:
+        # 1. Load existing export state if present
+        existing_json = os.path.join(export_dir, "chat.json")
+        existing_messages: List[dict] = []
+        existing_metadata: dict = {}
+        existing_by_id: Dict[str, dict] = {}
+        existing_ids: set = set()
+
+        if os.path.exists(existing_json):
+            try:
+                with open(existing_json, 'r', encoding='utf-8') as f:
+                    existing_data = json.load(f)
+                existing_messages = existing_data.get('messages', []) or []
+                existing_metadata = existing_data.get('metadata', {}) or {}
+                for m in existing_messages:
+                    mid = str(m.get('id', ''))
+                    if mid and mid != 'Unknown':
+                        existing_ids.add(mid)
+                        existing_by_id[mid] = m
+            except Exception as e:
+                print(f"[!] Could not read existing chat.json ({e}); starting fresh.")
+                existing_messages = []
+                existing_metadata = {}
+                existing_ids = set()
+                existing_by_id = {}
+
+        # Determine existing time bounds and cursor state
+        newest_existing_ts: Optional[float] = None
+        newest_existing_str = ""
+        oldest_existing_ts: Optional[float] = None
+        oldest_existing_str = ""
+        oldest_existing_id: Optional[str] = None
+
+        for m in existing_messages:
+            t = m.get('timestamp_ts') or 0.0
+            mid = str(m.get('id', ''))
+            if t > 0.0:
+                if newest_existing_ts is None or t > newest_existing_ts:
+                    newest_existing_ts = t
+                    newest_existing_str = m.get('timestamp', '')
+                if oldest_existing_ts is None or t < oldest_existing_ts:
+                    oldest_existing_ts = t
+                    oldest_existing_str = m.get('timestamp', '')
+                    if mid and mid != 'Unknown':
+                        oldest_existing_id = mid
+
+        saved_oldest_cursor = existing_metadata.get('oldest_cursor') or oldest_existing_id
+        history_complete = bool(existing_metadata.get('history_complete', False))
+        pending_gaps: List[dict] = list(existing_metadata.get('pending_gaps', []) or [])
+
+        if existing_messages:
+            print(f"[+] Found existing export (chat.json) with {len(existing_messages)} messages.")
+            if oldest_existing_str and newest_existing_str:
+                print(f"    Saved range:      {oldest_existing_str} -> {newest_existing_str}")
+            print(f"    History complete: {'Yes' if history_complete else 'No (will fetch older messages)'}")
+        elif os.path.exists(os.path.join(export_dir, "chat.txt")):
+            print("[+] Found legacy TXT-only export without chat.json. Downloading full history to create a complete resumable export...")
+
+        user_map = thread_info.get('user_map', {})
+        unlimited = (max_messages is None or max_messages <= 0)
+        remaining_budget: Optional[int] = None if unlimited else int(max_messages)
+
+        fetched_raw_items: List[dict] = []
+        new_oldest_cursor = saved_oldest_cursor
+        new_history_complete = history_complete
+        new_pending_gaps: List[dict] = []
+        interrupted = False
+
+        def _checkpoint_save(batch_items: List[dict], cur_cursor: Optional[str], phase_gaps: Optional[List[dict]] = None):
+            """Atomically persist intermediate progress to chat.json during long fetches."""
+            combined_raw = fetched_raw_items + batch_items
+            if not combined_raw:
+                return
+            partial_processed = []
+            for raw_item in reversed(combined_raw):
+                raw_mid = str(raw_item.get('item_id') or raw_item.get('id') or '')
+                p_msg, _, _ = self._process_raw_item(
+                    raw_item, user_map, export_dir, media_dir,
+                    download_media=False,
+                    existing_msg=existing_by_id.get(raw_mid)
+                )
+                partial_processed.append(p_msg)
+            merged_partial = self._merge_messages(existing_messages, partial_processed)
+            ckpt_info = dict(thread_info)
+            ckpt_info['export_date'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            ckpt_info['history_complete'] = False
+            if cur_cursor and cur_cursor not in ('Unknown', 'MINCURSOR', 'MAXCURSOR'):
+                ckpt_info['oldest_cursor'] = cur_cursor
+            if merged_partial:
+                ckpt_info['oldest_message_id'] = merged_partial[0].get('id')
+                ckpt_info['newest_message_id'] = merged_partial[-1].get('id')
+            if phase_gaps:
+                ckpt_info['pending_gaps'] = phase_gaps
+            export_chat_to_json(ckpt_info, merged_partial, existing_json)
+
+        # 2. Fetch messages (full or bidirectional incremental)
+        if not existing_messages or full_rescan:
+            if full_rescan and existing_messages:
+                print("[+] Full rescan enabled: scanning full conversation to fill any missing records...")
+            res = self.fetch_messages_with_state(
+                thread_id=target_thread_id,
+                max_messages=remaining_budget,
+                start_cursor=None,
+                stop_before_ts=None,
+                stop_at_ids=None,
+                on_batch=lambda items, cur: _checkpoint_save(items, cur),
+            )
+            fetched_raw_items.extend(res['messages'])
+            interrupted = res['interrupted']
+            if res['reached_beginning']:
+                new_history_complete = True
+                new_pending_gaps = []
+            elif not existing_messages:
+                new_history_complete = False
+                new_oldest_cursor = res['oldest_cursor']
+            else:
+                # Interrupted full_rescan on an existing export: keep previous completion metadata if safer
+                new_history_complete = history_complete
+                new_oldest_cursor = saved_oldest_cursor or res['oldest_cursor']
+                new_pending_gaps = pending_gaps
+        else:
+            # Phase 1: Fetch NEWER messages after newest_existing
+            print(f"[+] Step 1: Checking for newer messages after {newest_existing_str or 'last saved message'}...")
+            res_newer = self.fetch_messages_with_state(
+                thread_id=target_thread_id,
+                max_messages=remaining_budget,
+                start_cursor=None,
+                stop_before_ts=newest_existing_ts,
+                stop_at_ids=existing_ids,
+                on_batch=lambda items, cur: _checkpoint_save(
+                    items,
+                    saved_oldest_cursor,
+                    phase_gaps=pending_gaps + ([{"cursor": cur, "stop_before_ts": newest_existing_ts}] if cur else [])
+                ),
+            )
+            newer_only = [
+                item for item in res_newer['messages']
+                if str(item.get('item_id') or item.get('id') or '') not in existing_ids
+            ]
+            fetched_raw_items.extend(res_newer['messages'])
+            interrupted = res_newer['interrupted']
+
+            if remaining_budget is not None:
+                remaining_budget = max(0, remaining_budget - len(newer_only))
+
+            # If Phase 1 stopped before reaching existing history (hit limit or interrupted),
+            # record a gap cursor so the next run fills between the new top and old top.
+            if not res_newer['stopped_at_existing'] and not res_newer['reached_beginning']:
+                if res_newer['oldest_cursor'] and res_newer['oldest_cursor'] not in ('Unknown', 'MINCURSOR', 'MAXCURSOR'):
+                    new_pending_gaps.append({
+                        "cursor": res_newer['oldest_cursor'],
+                        "stop_before_ts": newest_existing_ts
+                    })
+
+            if res_newer['reached_beginning']:
+                new_history_complete = True
+
+            # Phase 1.5: Close any pending gaps from previously interrupted newer syncs
+            for gap in pending_gaps:
+                if interrupted or (remaining_budget is not None and remaining_budget <= 0):
+                    new_pending_gaps.append(gap)
+                    continue
+                gap_cursor = gap.get('cursor')
+                if not gap_cursor:
+                    continue
+                print(f"[+] Resuming pending gap from cursor {gap_cursor}...")
+                res_gap = self.fetch_messages_with_state(
+                    thread_id=target_thread_id,
+                    max_messages=remaining_budget,
+                    start_cursor=gap_cursor,
+                    stop_before_ts=gap.get('stop_before_ts'),
+                    stop_at_ids=existing_ids,
+                    on_batch=lambda items, cur, g=gap: _checkpoint_save(
+                        items,
+                        saved_oldest_cursor,
+                        phase_gaps=new_pending_gaps + ([{"cursor": cur, "stop_before_ts": g.get('stop_before_ts')}] if cur else [])
+                    ),
+                )
+                gap_new = [
+                    item for item in res_gap['messages']
+                    if str(item.get('item_id') or item.get('id') or '') not in existing_ids
+                ]
+                fetched_raw_items.extend(res_gap['messages'])
+                if remaining_budget is not None:
+                    remaining_budget = max(0, remaining_budget - len(gap_new))
+                if res_gap['interrupted']:
+                    interrupted = True
+                if not res_gap['stopped_at_existing'] and not res_gap['reached_beginning']:
+                    next_gap_cur = res_gap['oldest_cursor'] or gap_cursor
+                    new_pending_gaps.append({
+                        "cursor": next_gap_cur,
+                        "stop_before_ts": gap.get('stop_before_ts')
+                    })
+
+            # Phase 2: Fetch OLDER messages before oldest_existing (if conversation start not reached yet)
+            if not interrupted and not new_history_complete and (remaining_budget is None or remaining_budget > 0):
+                if saved_oldest_cursor and saved_oldest_cursor not in ('Unknown', 'MINCURSOR', 'MAXCURSOR'):
+                    print(f"[+] Step 2: Fetching older messages before {oldest_existing_str or saved_oldest_cursor}...")
+                    res_older = self.fetch_messages_with_state(
+                        thread_id=target_thread_id,
+                        max_messages=remaining_budget,
+                        start_cursor=saved_oldest_cursor,
+                        stop_before_ts=None,
+                        stop_at_ids=None,
+                        on_batch=lambda items, cur: _checkpoint_save(items, cur, phase_gaps=new_pending_gaps),
+                    )
+                    fetched_raw_items.extend(res_older['messages'])
+                    if res_older['oldest_cursor'] and res_older['oldest_cursor'] not in ('Unknown', 'MINCURSOR', 'MAXCURSOR'):
+                        new_oldest_cursor = res_older['oldest_cursor']
+                    if res_older['reached_beginning']:
+                        new_history_complete = True
+                    if res_older['interrupted']:
+                        interrupted = True
+            elif new_history_complete:
+                print("[+] Step 2: Older message history is already complete (beginning of chat was reached previously).")
+
+        if not fetched_raw_items and not existing_messages:
             print("[!] No messages found to export.")
             return None
 
-        # Instagram returns messages newest -> oldest; reverse to chronological order (oldest -> newest)
-        raw_items_chronological = list(reversed(raw_items))
-        print(f"[+] Processing {len(raw_items_chronological)} messages in chronological order...")
+        # Deduplicate fetched raw items before processing (newest -> oldest reversed to chronological)
+        dedup_raw_items: List[dict] = []
+        seen_fetched_ids = set()
+        for item in reversed(fetched_raw_items):
+            raw_mid = item.get('item_id') or item.get('id') or item.get('client_context')
+            key = str(raw_mid) if raw_mid is not None else f"__raw_{len(dedup_raw_items)}"
+            if key not in seen_fetched_ids:
+                seen_fetched_ids.add(key)
+                dedup_raw_items.append(item)
 
-        # 2. Extract media and parse messages
-        processed_messages = []
-        user_map = thread_info.get('user_map', {})
+        new_unique_count = sum(
+            1 for item in dedup_raw_items
+            if str(item.get('item_id') or item.get('id') or item.get('client_context') or '') not in existing_ids
+        )
+
+        # 3. Process newly fetched messages and reconcile/download media
         total_media_count = 0
         downloaded_media_count = 0
-
         if download_media:
             os.makedirs(media_dir, exist_ok=True)
-            print("[+] Media download enabled. Inspecting media files...")
+            print("[+] Media download enabled. Checking and downloading media files...")
 
-        for idx, item in enumerate(raw_items_chronological):
-            info = extract_message_info(item, self.my_user_id)
-            user_id_str = str(info['user_id'])
-            
-            # Determine sender display name
-            if info['is_sent_by_viewer'] or user_id_str == str(self.my_user_id):
-                sender_name = f"{self.my_username} (You)"
-            elif user_id_str in user_map:
-                sender_name = user_map[user_id_str]
-            else:
-                sender_name = f"User {user_id_str}"
+        processed_new: List[dict] = []
+        if dedup_raw_items:
+            print(f"[+] Processing {len(dedup_raw_items)} fetched messages ({new_unique_count} new)...")
+            for item in dedup_raw_items:
+                raw_mid = str(item.get('item_id') or item.get('id') or '')
+                p_msg, m_tot, m_dl = self._process_raw_item(
+                    item, user_map, export_dir, media_dir,
+                    download_media=download_media,
+                    existing_msg=existing_by_id.get(raw_mid)
+                )
+                total_media_count += m_tot
+                downloaded_media_count += m_dl
+                processed_new.append(p_msg)
 
-            media_items = extract_media_urls(item)
-            message_media_records = []
+        # Merge with existing messages, deduplicate, and sort chronologically
+        processed_messages = self._merge_messages(existing_messages, processed_new)
 
-            for m_idx, m in enumerate(media_items):
-                total_media_count += 1
-                media_record = {
-                    "type": m['type'],
-                    "url": m['url'],
-                    "ext": m['ext'],
-                    "local_path": None,
-                    "downloaded": False
-                }
+        # Heal existing local media paths & download missing media if requested
+        healed_media, backfilled_media = self._reconcile_existing_media(
+            processed_messages, export_dir, media_dir, download_media=download_media
+        )
+        if healed_media > 0:
+            print(f"[+] Linked {healed_media} previously downloaded local media files.")
+        if backfilled_media > 0:
+            print(f"[+] Downloaded {backfilled_media} missing media files for existing messages.")
+            downloaded_media_count += backfilled_media
+            total_media_count += backfilled_media
 
-                if download_media and m.get('url'):
-                    ts_clean = (info['timestamp'] or "date").replace(':', '').replace('-', '').replace(' ', '_')
-                    msg_id_clean = sanitize_filename(str(info['id']))
-                    filename = f"{ts_clean}_{msg_id_clean}_{m_idx+1}.{m['ext']}"
-                    file_path = os.path.join(media_dir, filename)
-
-                    # Only download if not already cached/downloaded
-                    if not os.path.exists(file_path):
-                        success = download_media_file(m['url'], file_path)
-                    else:
-                        success = True
-
-                    if success:
-                        downloaded_media_count += 1
-                        media_record['local_path'] = f"media/{filename}"
-                        media_record['downloaded'] = True
-                    else:
-                        media_record['local_path'] = m['url']
-                else:
-                    media_record['local_path'] = m.get('url')
-
-                message_media_records.append(media_record)
-
-            processed_msg = {
-                "id": str(info['id']),
-                "user_id": user_id_str,
-                "sender_name": sender_name,
-                "is_sent_by_viewer": bool(info['is_sent_by_viewer']),
-                "timestamp": info['timestamp'],
-                "timestamp_ts": info['timestamp_ts'],
-                "item_type": info['item_type'],
-                "category": info['category'],
-                "summary": info['summary'],
-                "text": item.get('text') if isinstance(item, dict) else getattr(item, 'text', None),
-                "media_files": message_media_records,
-                "raw": item if isinstance(item, dict) else {}
-            }
-            processed_messages.append(processed_msg)
-
+        # Update metadata with pagination state for future incremental runs
         thread_info['export_date'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        thread_info['history_complete'] = bool(new_history_complete and not new_pending_gaps)
+        if processed_messages:
+            thread_info['oldest_message_id'] = processed_messages[0].get('id')
+            thread_info['newest_message_id'] = processed_messages[-1].get('id')
+            if not new_oldest_cursor or new_oldest_cursor in ('Unknown', 'MINCURSOR', 'MAXCURSOR'):
+                new_oldest_cursor = processed_messages[0].get('id')
+        if new_oldest_cursor and new_oldest_cursor not in ('Unknown', 'MINCURSOR', 'MAXCURSOR'):
+            thread_info['oldest_cursor'] = new_oldest_cursor
+        if new_pending_gaps:
+            thread_info['pending_gaps'] = new_pending_gaps
+        else:
+            thread_info.pop('pending_gaps', None)
 
-        # 3. Export to requested formats
+        # 4. Export to requested formats
         created_files = []
         if 'txt' in formats:
             txt_path = os.path.join(export_dir, "chat.txt")
             export_chat_to_txt(thread_info, processed_messages, txt_path)
             created_files.append(txt_path)
 
-        if 'json' in formats:
-            json_path = os.path.join(export_dir, "chat.json")
-            export_chat_to_json(thread_info, processed_messages, json_path)
-            created_files.append(json_path)
+        # Always save chat.json so future runs can resume incrementally from exact cursor/IDs
+        json_path = os.path.join(export_dir, "chat.json")
+        export_chat_to_json(thread_info, processed_messages, json_path)
+        created_files.append(json_path)
 
         if 'html' in formats:
             html_path = os.path.join(export_dir, "chat.html")
@@ -1994,10 +2558,19 @@ class IGDMTool:
             created_files.append(html_path)
 
         print("\n" + "=" * 65)
-        print("CONVERSATION DOWNLOAD COMPLETE!")
+        if interrupted:
+            print("CONVERSATION DOWNLOAD PAUSED (PROGRESS SAVED - RE-RUN TO RESUME)")
+        else:
+            print("CONVERSATION DOWNLOAD COMPLETE!")
         print("=" * 65)
         print(f"Chat:             {thread_info.get('title')}")
+        if existing_messages:
+            print(f"Previous Export:  {len(existing_messages)} messages")
+            print(f"Newly Added:      {len(processed_messages) - len(existing_messages)} messages")
         print(f"Messages Saved:   {len(processed_messages)}")
+        if processed_messages:
+            print(f"Date Range:       {processed_messages[0].get('timestamp', '?')} -> {processed_messages[-1].get('timestamp', '?')}")
+        print(f"Full History:     {'Complete' if thread_info['history_complete'] else 'Partial (re-run to continue older messages)'}")
         if download_media:
             print(f"Media Downloaded: {downloaded_media_count} / {total_media_count} files")
         print(f"Saved Directory:  {os.path.abspath(export_dir)}")
@@ -2179,10 +2752,8 @@ class IGDMTool:
             else:
                 return
 
-            limit_input = input("Max messages to export per conversation (default 2000, 0 for unlimited): ").strip()
-            max_msgs = int(limit_input) if limit_input.isdigit() and int(limit_input) > 0 else 2000
-            if limit_input == "0":
-                max_msgs = 50000
+            limit_input = input("Max messages to export per conversation (Enter or 0 for ALL/unlimited, or enter a number): ").strip()
+            max_msgs = int(limit_input) if limit_input.isdigit() and int(limit_input) > 0 else 0
 
             fmt_choice = input("\nExport format:\n1. All formats (TXT + JSON + HTML) [Recommended]\n2. Plain Text (.txt)\n3. JSON (.json)\n4. HTML Chat View (.html)\nChoice (1-4, default 1): ").strip()
             formats = ['txt', 'json', 'html']
@@ -2208,10 +2779,8 @@ class IGDMTool:
             return
 
         # Common single chat download settings
-        limit_input = input("\nHow many messages to download? (default 5000, 0 for unlimited): ").strip()
-        max_msgs = int(limit_input) if limit_input.isdigit() and int(limit_input) > 0 else 5000
-        if limit_input == "0":
-            max_msgs = 50000
+        limit_input = input("\nHow many messages to download? (Enter or 0 for ALL/unlimited, or enter a number): ").strip()
+        max_msgs = int(limit_input) if limit_input.isdigit() and int(limit_input) > 0 else 0
 
         fmt_choice = input("\nExport format:\n1. All formats (TXT + JSON + HTML) [Recommended]\n2. Plain Text (.txt)\n3. JSON (.json)\n4. HTML Chat View (.html)\nChoice (1-4, default 1): ").strip()
         formats = ['txt', 'json', 'html']
@@ -2225,12 +2794,16 @@ class IGDMTool:
         media_ans = input("\nDownload media files (photos, videos, audio notes)? (y/n, default n): ").strip().lower()
         download_media = (media_ans == 'y' or media_ans == 'yes')
 
+        rescan_ans = input("\nForce full rescan for any missing messages in existing exports? (y/n, default n - smart resume): ").strip().lower()
+        full_rescan = (rescan_ans == 'y' or rescan_ans == 'yes')
+
         self.download_chat(
             thread_id=target_thread_id,
             thread_title=target_title,
             max_messages=max_msgs,
             formats=formats,
-            download_media=download_media
+            download_media=download_media,
+            full_rescan=full_rescan
         )
 
     def menu_loop(self):

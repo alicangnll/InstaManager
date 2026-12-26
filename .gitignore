@@ -11,6 +11,11 @@ session.json
 exports/
 downloads/
 
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
 # Virtual environments
 venv/
 env/

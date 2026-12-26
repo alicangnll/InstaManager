@@ -1,6 +1,4 @@
-# Instagram DM Tool - Bulk Unsend & Chat Export
-
-**English** | [Türkçe](README_TR.md)
+# Instagram DM Tool - Unlimited Pagination & Working Unsend
 
 A Python tool using [instagrapi](https://github.com/subzeroid/instagrapi) to:
 - Log in to Instagram with session persistence (supports Username/Password, 2FA, and Browser Session ID)
@@ -9,7 +7,6 @@ A Python tool using [instagrapi](https://github.com/subzeroid/instagrapi) to:
 - View unlimited messages in any thread with proper cursor-based pagination
 - Search and filter messages by **All Messages**, **Keywords**, **Photos & Media**, **Links & URLs**, or **Recent Date Range**
 - **Bulk unsend** your own messages, scam links, photos, videos, and disappearing snaps
-- **Chat Download & Backup:** Export conversations to readable **Text (.txt)**, structured **JSON (.json)**, and interactive **HTML (.html)** with optional media downloads (photos, videos, audio notes)
 
 ---
 
@@ -134,10 +131,9 @@ This tool needs `instagrapi` to connect to Instagram. Make sure you install or u
    4. View Messages (Unlimited pagination in selected conversation)
    5. Search / Filter Messages (In selected conversation)
    6. Unsend Queued Messages (In selected conversation)
-   7. CLEAN ALL CONVERSATIONS (Account-Wide Scam Unsend)
-   8. DOWNLOAD / EXPORT CHAT (Save to TXT, JSON, HTML & Media) [NEW]
-   9. Logout / Switch Account
-   10. Exit
+   7. CLEAN ALL CONVERSATIONS (Account-Wide Scam Unsend) [NEW]
+   8. Logout / Switch Account
+   9. Exit
    ```
 
 ---
@@ -165,9 +161,7 @@ Select **Option 1** from the menu. You can choose between two login methods:
 4. Double-click its **Value** and copy the entire string.
 5. In the tool, select **Option 1 -> Method 2**, paste your `sessionid`, and press Enter.
 
-Your session is automatically saved to `session.json` so you stay logged in between runs! The file is written with **owner-only permissions (`0600`)** and excluded from git via `.gitignore` — treat it like your password.
-
-<img width="2932" height="1248" alt="image" src="https://github.com/user-attachments/assets/80a1e6ed-8c48-4298-b748-c5cfdf3646d8" />
+Your session is automatically saved to `session.json` so you stay logged in between runs!
 
 ---
 
@@ -183,7 +177,6 @@ Your session is automatically saved to `session.json` so you stay logged in betw
    - 2. Recent 50 conversations
    - 3. Recent 100 conversations
    - 4. **ALL conversations in inbox (Full inbox scan)**
-   - 5. Custom number (e.g. `150`)
 3. **Choose what to unsend:**
    - **1. ALL messages & media sent by you:** Unsends everything your account sent.
    - **2. Only Links & URLs:** Unsends all scam websites and links.
@@ -220,50 +213,7 @@ If you only need to clean up a specific conversation:
 
 ---
 
-### Step 8: Download & Export Conversations (Option 8 - NEW)
-
-You can backup and download your Instagram direct message history anytime!
-
-1. Select **Option 8: DOWNLOAD / EXPORT CHAT (Save to TXT, JSON, HTML & Media)**.
-2. Choose what you want to download:
-   - **1. Download currently selected conversation:** Exports the currently active thread.
-   - **2. Download conversation by Username or Thread ID:** Search for any user or thread ID.
-   - **3. Bulk Download: Multiple / All inbox conversations:** Back up your entire inbox in one go!
-     - Pick how many conversations: recent `10`, `25`, `50`, **ALL**, or a custom number.
-     - Message depth applies per conversation (default `2000`, `0` for unlimited).
-3. **Choose message depth:**
-   - Single chat: default `5000` messages (`0` for unlimited history). Deep cursor pagination walks back to the earliest message.
-4. **Choose export format:**
-   - `1. All formats (TXT + JSON + HTML) [Recommended]`
-   - `2. Plain Text (.txt)` — Clean chronological transcript.
-   - `3. JSON (.json)` — Full structured archive with metadata and timestamps.
-   - `4. HTML Chat View (.html)` — Beautiful Instagram-themed dark mode UI with interactive search!
-5. **Download media files:**
-   - Type `y` to download all photos, videos, and audio notes to a local `media/` folder.
-   - Type `n` to save text only and keep media links.
-
-All exports are neatly organized inside the `exports/` folder:
-```
-exports/
-├── @friend_123456789/          <-- Single conversation export
-│   ├── chat.html        <-- Open in any browser to read chat like Instagram!
-│   ├── chat.txt         <-- Plain text format
-│   ├── chat.json        <-- Full structured data
-│   └── media/           <-- Photos, videos, voice recordings
-└── inbox_backup_20260101_120000/   <-- Bulk inbox backup (one folder per chat)
-    └── @friend_123456789/ ...
-```
-
----
-
 ## 🎯 Common Use Cases
-
-### Backing Up Conversations Before Unsent / Account Reset
-1. Log in (Option 1).
-2. Select **Option 8 (DOWNLOAD / EXPORT CHAT)**.
-3. Choose Option 1 (Selected chat) or Option 3 (Bulk inbox export).
-4. Select format `1` (All formats) and `y` for media.
-5. Your entire chat history and media are safely saved on your computer!
 
 ### Recovering from a Hacked Account (Account-Wide Cleanup)
 1. Log in using your browser's **Session ID** (Option 1 -> Method 2).
@@ -299,22 +249,13 @@ You do **not** need to disable 2FA! The tool prompts for your 6-digit verificati
 **A:** Yes! The tool supports unsending text messages, direct photo/video uploads, disappearing snaps (`raven_media`), reels, and shared links.
 
 ### Q: How fast does it unsend?
-**A:** The tool pauses briefly between deletions (0.4–1.5 seconds depending on the flow, and ~1 second between conversations during account-wide cleanup) to adhere to Instagram rate limits and prevent temporary account locks.
+**A:** The tool includes a 1-second delay between deletions to adhere to Instagram rate limits and prevent temporary account locks.
 
 ---
 
 ## 📋 Requirements
-- Python 3.8+
+- Python 3.6+
 - `instagrapi>=3.2.0` (install via `pip install --upgrade -r requirements.txt`)
-
----
-
-## 🧪 Running Tests
-The project includes a unit test suite (message parsing, pagination, export formats, and download flows) built with `unittest` and mocks — no Instagram account needed:
-
-```bash
-python -m unittest test_instagram_dm_tool -v
-```
 
 ---
 
